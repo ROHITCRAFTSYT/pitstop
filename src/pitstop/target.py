@@ -24,6 +24,10 @@ class EditError(ValueError):
     pass
 
 
+class EvalError(RuntimeError):
+    """The target's eval command crashed, timed out or wrote unusable results."""
+
+
 class Target:
     def __init__(self, root: str | os.PathLike, model: str, python: str | None = None) -> None:
         self.root = pathlib.Path(root).resolve()
@@ -53,32 +57,45 @@ class Target:
     def evaluate(self, run_id: str, variant: str) -> dict:
         out = self.work / "runs" / run_id / f"{variant}.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        proc = self._run(
-            self._expand(self.eval_cmd, out=str(out)),
-            env={"PITSTOP_RUN_ID": run_id, "PITSTOP_VARIANT": variant, "PYTHONIOENCODING": "utf-8"},
-        )
+        try:
+            proc = self._run(
+                self._expand(self.eval_cmd, out=str(out)),
+                env={"PITSTOP_RUN_ID": run_id, "PITSTOP_VARIANT": variant, "PYTHONIOENCODING": "utf-8"},
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise EvalError(f"eval command timed out after {exc.timeout:.0f}s") from exc
         if proc.returncode != 0 or not out.exists():
-            raise RuntimeError(f"eval command failed ({proc.returncode}):\n{proc.stderr[-3000:]}")
-        results = json.loads(out.read_text(encoding="utf-8"))
+            raise EvalError(f"eval command failed ({proc.returncode}):\n{proc.stderr[-3000:]}")
+        try:
+            results = json.loads(out.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise EvalError(f"eval command wrote invalid JSON: {exc}") from exc
+        if not isinstance(results, dict) or not {"summary", "tasks"} <= results.keys():
+            raise EvalError("eval results need `summary` and `tasks`")
         results["path"] = str(out)
         return results
 
     def run_tests(self) -> tuple[bool, str]:
         if not self.test_cmd:
             return True, "no test command configured"
-        proc = self._run(self._expand(self.test_cmd), timeout=600)
+        try:
+            proc = self._run(self._expand(self.test_cmd), timeout=600)
+        except subprocess.TimeoutExpired as exc:
+            return False, f"tests timed out after {exc.timeout:.0f}s"
         return proc.returncode == 0, (proc.stdout + proc.stderr)[-4000:]
 
     # -- files ------------------------------------------------------------
     def is_editable(self, rel: str) -> bool:
         rel = rel.replace("\\", "/")
+        if not (self.root / rel).resolve().is_relative_to(self.root) or ".." in rel.split("/"):
+            return False
         return any(fnmatch.fnmatch(rel, pattern) for pattern in self.editable)
 
     def read(self, rel: str) -> str:
         return (self.root / rel).read_text(encoding="utf-8")
 
     def source_bundle(self, include_context: bool = True) -> str:
-        files = list(self.editable) + (list(self.context) if include_context else [])
+        files = self.editable_existing() + (list(self.context) if include_context else [])
         parts = []
         for rel in files:
             path = self.root / rel
@@ -90,10 +107,13 @@ class Target:
     def apply(self, edits: list[Edit]) -> list[str]:
         """Apply search/replace edits atomically. Raises EditError and leaves files untouched on any problem."""
         staged: dict[str, str] = {}
+        tracked = set(self.editable_existing())
         for edit in edits:
             rel = edit.file.replace("\\", "/")
             if not self.is_editable(rel):
                 raise EditError(f"{rel} is not editable (allowed: {', '.join(self.editable)})")
+            if rel not in tracked:
+                raise EditError(f"{rel} does not exist in git; edits can only change tracked files")
             text = staged.get(rel, self.read(rel))
             count = text.count(edit.search)
             if count != 1:
@@ -139,7 +159,8 @@ class Target:
         self.git("checkout", "--", *self.editable_existing())
 
     def editable_existing(self) -> list[str]:
-        return [rel for rel in self.editable if (self.root / rel).exists()]
+        """Tracked files matching the `editable` patterns, so reverts and commits cover globs too."""
+        return [rel for rel in self.git("ls-files").splitlines() if self.is_editable(rel) and (self.root / rel).exists()]
 
     def commit(self, message: str) -> str:
         self.git("add", *self.editable_existing())

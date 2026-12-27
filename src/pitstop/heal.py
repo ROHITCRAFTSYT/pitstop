@@ -13,7 +13,7 @@ from pitstop import evidence as evidence_mod
 from pitstop.crew import diagnose, propose_patch
 from pitstop.graph import EntireGraph
 from pitstop.llm import LLM, BudgetExceeded
-from pitstop.target import EditError, Target
+from pitstop.target import EditError, EvalError, Target
 
 
 @dataclass
@@ -230,7 +230,15 @@ def _try(target: Target, llm: LLM, run: HealRun, current: dict, hypothesis: dict
     attempt["files"] = files
     attempt["diff"] = diff
     emit("patched", attempt=attempt)
-    candidate = _evaluate(target, run, f"r{round_no}-{len(run.attempts) + 1}", emit)
+    try:
+        candidate = _evaluate(target, run, f"r{round_no}-{len(run.attempts) + 1}", emit)
+    except EvalError as exc:
+        target.revert()
+        attempt["reason"] = f"evals crashed after the patch: {str(exc)[-300:]}"
+        attempt["after_failures"] = [str(exc)[-300:]]
+        neatlogs.log("evals crashed after patch", level="warning")
+        emit("attempt_done", attempt=attempt)
+        return attempt
     verdict = compare(current, candidate)
     attempt["deltas"] = verdict.deltas
     attempt["reason"] = verdict.reason
